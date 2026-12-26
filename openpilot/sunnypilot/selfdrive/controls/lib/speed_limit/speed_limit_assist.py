@@ -63,6 +63,9 @@ class SpeedLimitAssist:
     self._zone = 0.
     self._since = 0
     self._prompt_cap: float | None = None
+    self._manual_cap: float | None = None
+    self._seen = self._barrier = 0
+    self._settling = None
     self._release: float | None = None
     self.long_engaged_timer = 0
     self.pre_active_timer = 0
@@ -95,10 +98,12 @@ class SpeedLimitAssist:
     self.state = SpeedLimitAssistState.disabled
     self._state_prev = SpeedLimitAssistState.disabled
     self.pcm_op_long = CP.openpilotLongitudinalControl and CP.pcmCruise
+    self._ford = self.pcm_op_long and getattr(CP, 'brand', '') == 'ford'
 
     self._plus_hold = 0.
     self._minus_hold = 0.
     self._release_toggle_prev = 0
+    self._plus_released = False
 
     # TODO-SP: SLA's own output_a_target for planner
     # Solution functions mapped to respective states
@@ -133,24 +138,24 @@ class SpeedLimitAssist:
     else:
       events_sp.add(EventNameSP.speedLimitActive)
 
-  def confirmed_limit(self, target: float, current: bool) -> float:
+  def confirmed_limit(self, target: float, current: bool, raised: bool = False) -> float:
     # Held data may maintain or lower the ceiling, never confirm a rise.
-    if self._accepted is None or target <= self._accepted:
+    if self._accepted is None or target <= self._accepted or (current and self._speed_limit == self._zone):
       self._accepted = target
       self._candidate = None
-    elif not current or self._speed_limit <= self._zone:
+    elif not current or self._speed_limit < self._zone:
       self._candidate = None
     elif (self._speed_limit, target) != self._candidate:
       self._candidate = (self._speed_limit, target)
       self._since = self.frame
-    elif (self.frame - self._since) * DT_MDL >= 4.0:
+    elif raised or (self.frame - self._since) * DT_MDL >= 1.0:
       self._accepted = target
       self._candidate = None
     if current and target == self._accepted:
       self._zone = self._speed_limit
     return self._accepted
 
-  def limit_release(self, selected: float, events_sp: EventsSP) -> float:
+  def limit_release(self, selected: float, cruise: float) -> float:
     if self.state == SpeedLimitAssistState.disabled:
       self._release = None
       return selected
@@ -162,11 +167,13 @@ class SpeedLimitAssist:
         self.reported_state = SpeedLimitAssistState.pending
         self.is_enabled = True
       return self._release
-    self._release = selected if selected == self.output_v_target else None
+    self._release = selected if selected == self.output_v_target < min(cruise, self.v_cruise_cluster) else None
     return selected
 
   def get_v_target_from_control(self) -> float:
     if self._has_speed_limit:
+      if self._manual_cap is not None:
+        return min(self._manual_cap, self.v_cruise_cluster)
       if self.pcm_op_long and self._prompt_cap is not None:
         return min(self._prompt_cap, self.v_cruise_cluster)
       if self.pcm_op_long and self.is_enabled:
@@ -194,6 +201,7 @@ class SpeedLimitAssist:
       return
     now = time.monotonic()
     if any((released >> b) & 1 for b in CRUISE_BUTTONS_PLUS):
+      self._plus_released = True
       self._plus_hold = max(self._plus_hold, now + CRUISE_BUTTON_CONFIRM_HOLD)
     if any((released >> b) & 1 for b in CRUISE_BUTTONS_MINUS):
       self._minus_hold = max(self._minus_hold, now + CRUISE_BUTTON_CONFIRM_HOLD)
@@ -413,9 +421,10 @@ class SpeedLimitAssist:
 
   def update_events(self, events_sp: EventsSP) -> None:
     # A held ceiling or release ramp is not a new confirmation request.
-    if (self.state == SpeedLimitAssistState.preActive and self._state_prev != self.state and
+    if (self.state == SpeedLimitAssistState.preActive and
         self._has_speed_limit and self._speed_limit > 0 and self._speed_limit_final_last > 0):
-      events_sp.add(EventNameSP.speedLimitPreActive)
+      if not self.pcm_op_long or 0 < self._speed_limit_final_last < self.v_cruise_cluster:
+        events_sp.add(EventNameSP.speedLimitPreActive)
 
     if self.state == SpeedLimitAssistState.pending and self._state_prev != SpeedLimitAssistState.pending:
       events_sp.add(EventNameSP.speedLimitPending)
@@ -432,32 +441,108 @@ class SpeedLimitAssist:
         elif self.speed_limit_prev > 0 and self._speed_limit > 0:
           self.update_active_event(events_sp)
 
+  def _update_ford(self, buttons, now, cruise, continuous):
+    # Engagement and pedal overrides require a new press. A lower sign requires a new step.
+    zone, target = self._speed_limit, self._reader_cap
+    if not (self.enabled and self.long_enabled and self._has_speed_limit and target > 0):
+      self._manual_cap = self._accepted = self._candidate = self._settling = None
+      self._zone = 0.
+      self._barrier = now
+      return
+    if not continuous:
+      self._manual_cap = None
+      buttons = None
+    if zone <= 0:
+      # A valid last limit can sustain driver input, but cannot promote a pending higher sign.
+      self._candidate = None
+      zone, target = self._zone, self._accepted
+    if not continuous or not self.long_enabled_prev or not self._zone:
+      self._barrier = now
+      self._settling = self._candidate = None
+    if zone <= 0:
+      return
+    if zone < self._zone:
+      self._seen = max(self._seen, now)
+      self._settling = None
+
+    # Settle the cluster speed across two frames, not the transient CAN event.
+    step = buttons.fordSetStep if buttons is not None else 0
+    pending = self._settling
+    self._settling = None
+    settled = up = False
+    if pending and buttons is not None:
+      stamp, sign, cap, speed, up = pending
+      settled = (step in (0, stamp) and 0 <= now - stamp <= 200_000_000 and
+                 (zone, target, cruise) == (sign, cap, speed))
+    if (buttons is not None and step > self._seen and 0 <= now - step <= 200_000_000 and self._barrier < buttons.fordSetPress <= step
+        and abs(buttons.fordSetSpeed - cruise) < 0.01 and 0 < cruise < 50):
+      self._seen = step
+      self._settling = (step, zone, target, cruise, buttons.fordSetUp)
+
+    if zone > self._zone > 0 and target is not None:
+      if self._candidate != (zone, target):
+        self._candidate = (zone, target)
+        self._since = self.frame
+      if not (settled and up) and (self.frame - self._since) * DT_MDL < 1.0:
+        if settled and cruise < (self._manual_cap or self._accepted):
+          self._manual_cap = cruise
+        return
+    if zone != self._zone:
+      self._manual_cap = None
+    self._zone, self._accepted, self._candidate = zone, target, None
+    if settled:
+      self._manual_cap = cruise
+
   def update(self, long_enabled: bool, long_override: bool, v_ego: float, a_ego: float, v_cruise_cluster: float, speed_limit: float,
-             speed_limit_final_last: float, has_speed_limit: bool, distance: float, events_sp: EventsSP) -> None:
+             speed_limit_final_last: float, has_speed_limit: bool, distance: float, events_sp: EventsSP, buttons=None, now=0) -> None:
     self.long_enabled = long_enabled
     self.v_ego = v_ego
     self.a_ego = a_ego
 
     self._has_speed_limit = has_speed_limit
     self._speed_limit = speed_limit
-    if self.pcm_op_long:
+    self._reader_cap = speed_limit_final_last
+    metric = self.is_metric
+    self.update_params()
+    old_manual = self._manual_cap
+    old_zone = self._zone
+    if self._ford:
+      self._update_ford(buttons, now, v_cruise_cluster, metric == self.is_metric and not long_override)
+      if self._accepted is not None:
+        speed_limit_final_last = self._accepted
+    elif self.pcm_op_long:
       if has_speed_limit:
-        speed_limit_final_last = self.confirmed_limit(speed_limit_final_last, speed_limit > 0)
+        # Only a fresh bump during continuous engagement can confirm the same pending zone.
+        raised = long_enabled and self.long_enabled_prev and (self._plus_released or 0 < self.v_cruise_cluster < v_cruise_cluster)
+        speed_limit_final_last = self.confirmed_limit(speed_limit_final_last, speed_limit > 0, raised)
       else:
         self._accepted = self._candidate = None
         self._zone = 0.
     self._speed_limit_final_last = speed_limit_final_last
+    self._plus_released = False
     self._distance = distance
 
-    self.update_params()
     self.update_calculations(v_cruise_cluster)
 
     self._state_prev = self.state
     if self.pcm_op_long:
       self.is_enabled, self.is_active = self.update_state_machine_pcm_op_long()
+      if self._ford and self.long_enabled and self.enabled and self._accepted is not None:
+        if self._manual_cap is not None:
+          self._release = None
+          self.state = SpeedLimitAssistState.active
+          self.is_active = self.is_enabled = True
+        elif old_manual is not None:
+          self.state = SpeedLimitAssistState.inactive
+          self.is_active = self.is_enabled = False
+          self._prompt_cap = self._accepted
+        elif old_zone != self._zone or not self.is_enabled:
+          self._prompt_cap = self._accepted
 
-      # A prompt may lower the planner ceiling. Timeout is neither consent
-      # to accelerate nor confirmation. Keep the ceiling separate from state.
+      # On non-Ford timeout, drop both the ceiling and its release ramp.
+      if not self._ford and self._state_prev == SpeedLimitAssistState.preActive and self.state == SpeedLimitAssistState.inactive:
+        self._prompt_cap = self._release = None
+
       if not self._has_speed_limit or self.state == SpeedLimitAssistState.disabled or self.is_active:
         self._prompt_cap = None
       elif self._prompt_cap is not None or self.state == SpeedLimitAssistState.preActive:
@@ -474,7 +559,15 @@ class SpeedLimitAssist:
       # into PCM pending, which accepts a matching set speed immediately.
       self.reported_state = SpeedLimitAssistState.pending
       self.is_enabled = True
-    self.update_events(events_sp)
+    if self._ford:
+      if self._manual_cap is not None:
+        if old_manual != self._manual_cap:
+          events_sp.add(EventNameSP.speedLimitPreActive)
+      elif (self.state == SpeedLimitAssistState.preActive and self._speed_limit > 0 and
+            self._accepted is not None and 0 < self._accepted < v_cruise_cluster):
+        events_sp.add(EventNameSP.speedLimitPreActive)
+    else:
+      self.update_events(events_sp)
 
     # Update change tracking variables
     self.speed_limit_prev = self._speed_limit
